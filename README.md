@@ -198,7 +198,7 @@ sudo dnf install espeak-ng       # optional TTS
 
 ## Requirements
 
-- `bash` 4.0+ (macOS, Linux, WSL, or Git Bash).
+- `bash` 3.2+ (the one macOS comes with is fine), on macOS, Linux, WSL, or Git Bash.
 - `python3` for JSON payload parsing and agent setup.
 - **macOS**: `terminal-notifier` required for click-to-focus (`brew install terminal-notifier`).
 - **Linux**: `libnotify` (`notify-send`) recommended.
@@ -243,13 +243,14 @@ agent-notify --update                # update to latest release
 | `CODEX_NOTIFY_QUIET=1` | — | Suppress terminal echo |
 | `CODEX_ACTIVATE_BUNDLE` | auto-detected | macOS: app to activate on click |
 | `CODEX_SENDER_BUNDLE` | `com.microsoft.VSCode` | macOS: sender icon for `-activate` mode |
-| `CODEX_SUPPRESS_FRONTMOST=0` | `1` | Disable suppression when target app is frontmost |
+| `CODEX_SUPPRESS_FRONTMOST=1` | `0` | macOS: no notification while the target app is frontmost |
 | `CODEX_NOTIFY_EVENT_TYPES` | `*` | Codex event types to handle (comma-separated) |
 | `CODEX_NOTIFY_EXEC_ONLY=0` | `1` | macOS: use `-activate` instead of `-execute` |
 | `CODEX_NOTIFY_APP_ICON` | — | Custom icon path or URL |
 | `CODEX_NOTIFY_SAY=1` | — | Enable text-to-speech |
 | `CODEX_NOTIFY_SAY_VOICE` | system | TTS voice name |
 | `CODEX_NOTIFY_SAY_RATE` | system | TTS speech rate (wpm, macOS only) |
+| `CODEX_NOTIFY_SAY_DEVICE` | system | Audio device to speak on (macOS only; `say -a '?'` lists them). If it isn't connected, nothing is spoken |
 | `CODEX_NOTIFY_WEBHOOK` | — | Webhook URL (auto-detects service) |
 | `CODEX_NOTIFY_WEBHOOK_PRESET` | auto | Webhook format: `slack`, `discord`, `telegram`, `ntfy`, `generic` |
 | `CODEX_NOTIFY_TELEGRAM_CHAT_ID` | — | Telegram chat ID (required for telegram preset) |
@@ -303,7 +304,7 @@ CODEX_NOTIFY_SAY=1
 CODEX_NOTIFY_MIN_DURATION=30
 ```
 
-Any `CODEX_NOTIFY_*` or `CODEX_SILENT` variable can be set. The file is sourced when the notification fires (the agent passes the project's `cwd` in the payload). The legacy `.codex-notify.env` filename is also supported.
+`CODEX_NOTIFY_*` and `CODEX_SILENT` variables can be set, one plain `NAME=value` on each line, with quotes if you like. The file is read when the notification fires (the agent passes the project's `cwd` in the payload), and never run, so `$VARIABLES` and `$(commands)` in it stay as written. `CODEX_NOTIFY_HOOK`, `CODEX_NOTIFY_EXEC_CMD`, `CODEX_NOTIFY_ACTIVATE_CMD` and `CODEX_NOTIFY_LOG_FILE` are ignored there, because a project you cloned could use them to run something: set those in your own environment. The legacy `.codex-notify.env` filename is also supported.
 
 ## FAQ
 
@@ -344,11 +345,13 @@ Any `CODEX_NOTIFY_*` or `CODEX_SILENT` variable can be set. The file is sourced 
 
 - All data stays local by default. Webhook support (`CODEX_NOTIFY_WEBHOOK`) is opt-in and sends notification title/message to the configured URL.
 - Payload is read from stdin/args and used only to build notification text.
-- Per-project `.agent-notify.env` only processes lines matching `CODEX_NOTIFY_*` or `CODEX_SILENT` for safety.
+- A project's `.agent-notify.env` is read as plain text and can't run commands. It can still set a webhook, which would get your notifications for that project, so look for one in projects you didn't write.
+- 1.2.0 and earlier could run commands from that file, or from the text of a notification on Windows and on macOS without `terminal-notifier`. Please update.
 
 <details>
 <summary><strong>Changelog</strong></summary>
 
+- **1.3.0** — Security: a project's `.agent-notify.env` is read and no longer run, and settings that run a command or choose the log file are ignored there; the text of a notification can no longer run anything on Windows, or on macOS without `terminal-notifier`. `--setup-claude` and `--setup-gemini` write hooks in the shape both agents document, replace the ones older versions wrote, and leave a settings file they can't read alone: run `agent-notify --setup` again after updating. Claude Code's and Gemini CLI's permission prompts show what is being asked. A finished turn counts as `completion`, as documented. A title and message no longer wait for stdin. `CODEX_NOTIFY_SAY_DEVICE` (#5). `--update` points Homebrew installs to `brew upgrade`.
 - **1.2.0** — Formatting follows the destination: plain text on the desktop, in speech and on phones, real bold in the terminal, Slack mrkdwn, Telegram HTML and markdown for Discord; the generic webhook and your own hook get the text as written, with `title_plain` and `message_plain`. ntfy no longer shows raw JSON. `CODEX_NOTIFY_WEBHOOK_CATEGORIES` and `CODEX_NOTIFY_AGENT_NAME`. Per-window focus for all terminals. `--setup-codex` puts the hook at the root of the config and repairs configs an older version broke. An event passed as an argument no longer waits on stdin. Licence: AGPL-3.0-only (1.1.0 and earlier were MIT).
 - **1.1.0** — Smart event categories (completion, approval, question, error, auth). Git branch display. Terminal auto-detection (iTerm2, Ghostty, Warp, kitty, WezTerm, Alacritty). Multiplexer support (tmux, zellij). Rich webhook formatters (Slack, Discord, Telegram, ntfy). Session limit and API error detection.
 - **1.0.0** — Cross-platform (macOS, Linux, Windows WSL). Multi-agent (Codex CLI, Claude Code, Gemini CLI). Terminal bell, long-run threshold, duration display, per-project config. Renamed from codex-notify to agent-notify.

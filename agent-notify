@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 # ---------------------------------------------------------------------------
 # Platform detection
@@ -15,6 +15,70 @@ detect_platform() {
   esac
 }
 detect_platform
+
+# ---------------------------------------------------------------------------
+# Hook setup for the agents that keep JSON settings (Claude Code, Gemini CLI)
+# ---------------------------------------------------------------------------
+_setup_json_hooks() {
+  local agent="$1" config_file="$2" done_event="$3" self
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "agent-notify: error: python3 required for $agent setup" >&2
+    return 1
+  fi
+  mkdir -p "$(dirname "$config_file")"
+  python3 - "$self" "$config_file" "$agent" "$done_event" <<'PYSETUP'
+import json, os, shlex, shutil, sys
+
+script, config_path, agent, done_event = sys.argv[1:]
+
+def refuse(why):
+    print(f"agent-notify: error: {config_path} {why}. Nothing was changed.", file=sys.stderr)
+    sys.exit(1)
+
+text = ""
+if os.path.exists(config_path):
+    with open(config_path, encoding="utf-8") as f:
+        text = f.read()
+try:
+    settings = json.loads(text) if text.strip() else {}
+except ValueError as error:
+    refuse(f"is not plain JSON ({error}), so the hooks have to be added by hand")
+if not isinstance(settings, dict) or not isinstance(settings.get("hooks", {}), dict):
+    refuse("does not have the expected layout")
+before = json.dumps(settings)
+
+def ours(hook):
+    return isinstance(hook, dict) and "agent-notify" in str(hook.get("command", ""))
+
+hooks = settings.setdefault("hooks", {})
+for event in (done_event, "Notification"):
+    groups = hooks.setdefault(event, [])
+    if not isinstance(groups, list):
+        refuse(f"does not have a list of hooks for {event}")
+    # 1.2.0 and earlier put the hook straight in the list. Both agents want it in a group's own "hooks".
+    groups[:] = [g for g in groups if not (ours(g) and "hooks" not in g)]
+    if any(ours(h) for g in groups if isinstance(g, dict) for h in g.get("hooks") or []):
+        continue
+    hook = {"type": "command", "command": shlex.quote(script)}
+    if agent == "Gemini CLI":
+        hook = {"name": "agent-notify", **hook, "timeout": 10000}  # milliseconds
+    groups.append({"hooks": [hook]})
+
+if agent == "Gemini CLI" and hooks.get("enabled") is True:
+    del hooks["enabled"]  # written by 1.2.0 and earlier; hooks are on by default, and this is not an event
+
+if json.dumps(settings) == before:
+    print(f"{agent}: hooks already configured in {config_path}")
+    sys.exit(0)
+if text:
+    shutil.copy2(config_path, config_path + ".bak")
+with open(config_path, "w", encoding="utf-8") as f:
+    json.dump(settings, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+print(f"{agent}: added hooks to {config_path}")
+PYSETUP
+}
 
 # ---------------------------------------------------------------------------
 # CLI flags  (parsed before anything else)
@@ -64,6 +128,7 @@ Environment variables:
   CODEX_NOTIFY_SAY=1           Speak notification via TTS
   CODEX_NOTIFY_SAY_VOICE       Voice for TTS (e.g. Daniel, espeak voice)
   CODEX_NOTIFY_SAY_RATE        Speech rate (words per minute, macOS only)
+  CODEX_NOTIFY_SAY_DEVICE      Audio device to speak on (macOS only; list them with: say -a '?')
   CODEX_NOTIFY_WEBHOOK         Webhook URL (Discord, Slack, Telegram, ntfy, generic)
   CODEX_NOTIFY_WEBHOOK_PRESET  Webhook format: slack, discord, telegram, ntfy, generic
   CODEX_NOTIFY_TELEGRAM_CHAT_ID  Telegram chat ID (required for telegram preset)
@@ -84,8 +149,9 @@ Environment variables:
   CODEX_NOTIFY_ACTIVATE_CMD    Linux/Windows: command to focus the editor window
   CODEX_NOTIFY_GIT_BRANCH=1    Show git branch in notification (default: 1)
 
-Per-project: place a .agent-notify.env in your project root to override any
-CODEX_NOTIFY_* variable for that repo.
+Per-project: place a .agent-notify.env in your project root to override
+CODEX_NOTIFY_* variables for that repo. It is read as plain NAME=value lines, and
+those that run a command or choose the log file are ignored there.
 
 https://github.com/paultendo/agent-notify
 HELP
@@ -111,7 +177,7 @@ HELP
     exit $?
     ;;
   --test-claude-approval)
-    echo '{"hook_event_name":"Notification","session_id":"test-claude","cwd":"'"$PWD"'","notification":{"type":"permission_prompt","title":"Permission needed","message":"Claude wants to run a command"}}' \
+    echo '{"hook_event_name":"Notification","session_id":"test-claude","cwd":"'"$PWD"'","notification_type":"permission_prompt","title":"Permission needed","message":"Claude wants to run a command"}' \
       | "$0"
     exit $?
     ;;
@@ -160,141 +226,20 @@ HELP
     exit 0
     ;;
   --setup-claude)
-    self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-    config_file="$HOME/.claude/settings.json"
-    if ! command -v python3 >/dev/null 2>&1; then
-      echo "agent-notify: error: python3 required for Claude Code setup" >&2
-      exit 1
-    fi
-    mkdir -p "$HOME/.claude"
-    if [[ -f "$config_file" ]]; then
-      cp "$config_file" "${config_file}.bak"
-    fi
-    python3 - "$self" "$config_file" <<'PYSETUP'
-import json, sys, os
-
-script_path = sys.argv[1]
-config_path = sys.argv[2]
-
-settings = {}
-if os.path.exists(config_path):
-    with open(config_path) as f:
-        try:
-            settings = json.load(f)
-        except json.JSONDecodeError:
-            settings = {}
-
-hooks = settings.setdefault("hooks", {})
-hook_list = hooks.setdefault("Stop", [])
-
-# Check if already configured
-already = any(
-    isinstance(h, dict) and script_path in h.get("command", "")
-    for h in hook_list
-)
-if already:
-    print(f"Claude Code: hooks already configured in {config_path}")
-    sys.exit(0)
-
-# Add Stop hook (task completion)
-hook_list.append({
-    "type": "command",
-    "command": script_path
-})
-
-# Add Notification hook (permission prompts, idle, etc.)
-notif_list = hooks.setdefault("Notification", [])
-notif_already = any(
-    isinstance(h, dict) and script_path in h.get("command", "")
-    for h in notif_list
-)
-if not notif_already:
-    notif_list.append({
-        "type": "command",
-        "command": script_path
-    })
-
-with open(config_path, "w") as f:
-    json.dump(settings, f, indent=2)
-    f.write("\n")
-
-print(f"Claude Code: added hooks to {config_path}")
-PYSETUP
-    exit 0
+    _setup_json_hooks "Claude Code" "$HOME/.claude/settings.json" Stop
+    exit $?
     ;;
   --setup-gemini)
-    self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-    config_file="$HOME/.gemini/settings.json"
-    if ! command -v python3 >/dev/null 2>&1; then
-      echo "agent-notify: error: python3 required for Gemini CLI setup" >&2
-      exit 1
-    fi
-    mkdir -p "$HOME/.gemini"
-    if [[ -f "$config_file" ]]; then
-      cp "$config_file" "${config_file}.bak"
-    fi
-    python3 - "$self" "$config_file" <<'PYSETUP'
-import json, sys, os
-
-script_path = sys.argv[1]
-config_path = sys.argv[2]
-
-settings = {}
-if os.path.exists(config_path):
-    with open(config_path) as f:
-        try:
-            settings = json.load(f)
-        except json.JSONDecodeError:
-            settings = {}
-
-# Enable hooks
-tools = settings.setdefault("tools", {})
-tools["enableHooks"] = True
-hooks_config = settings.setdefault("hooks", {})
-hooks_config["enabled"] = True
-
-hook_list = hooks_config.setdefault("AfterAgent", [])
-
-# Check if already configured
-already = any(
-    isinstance(h, dict) and script_path in h.get("command", "")
-    for h in hook_list
-)
-if already:
-    print(f"Gemini CLI: hooks already configured in {config_path}")
-    sys.exit(0)
-
-# Add AfterAgent hook (task completion)
-hook_list.append({
-    "name": "agent-notify",
-    "description": "Send desktop notification when agent finishes",
-    "command": script_path,
-    "timeout": 10000
-})
-
-# Add Notification hook
-notif_list = hooks_config.setdefault("Notification", [])
-notif_already = any(
-    isinstance(h, dict) and script_path in h.get("command", "")
-    for h in notif_list
-)
-if not notif_already:
-    notif_list.append({
-        "name": "agent-notify",
-        "description": "Send desktop notification for permission prompts",
-        "command": script_path,
-        "timeout": 10000
-    })
-
-with open(config_path, "w") as f:
-    json.dump(settings, f, indent=2)
-    f.write("\n")
-
-print(f"Gemini CLI: added hooks to {config_path}")
-PYSETUP
-    exit 0
+    _setup_json_hooks "Gemini CLI" "$HOME/.gemini/settings.json" AfterAgent
+    exit $?
     ;;
   --update)
+    case "$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null || true)" in
+      */Cellar/agent-notify/*)
+        echo "agent-notify was installed with Homebrew. Update it with: brew update && brew upgrade agent-notify"
+        exit 0
+        ;;
+    esac
     if ! command -v curl >/dev/null 2>&1; then
       echo "agent-notify: error: curl is required for --update" >&2
       exit 1
@@ -317,7 +262,7 @@ PYSETUP
     echo "Updating agent-notify $VERSION -> $latest_ver ..."
     tmpdir="$(mktemp -d)"
     trap 'rm -rf "$tmpdir"' EXIT
-    curl -sL "https://github.com/paultendo/agent-notify/archive/refs/tags/${latest_tag}.tar.gz" \
+    curl -fsL "https://github.com/paultendo/agent-notify/archive/refs/tags/${latest_tag}.tar.gz" \
       | tar xz -C "$tmpdir"
     installer="$(find "$tmpdir" -name install-agent-notify.sh -maxdepth 2 -print -quit 2>/dev/null)"
     if [[ -z "$installer" || ! -f "$installer" ]]; then
@@ -335,8 +280,9 @@ esac
 # IMPORTANT: never write to stdout — Claude Code and Gemini CLI parse it
 # ---------------------------------------------------------------------------
 stdin_json=""
-# Codex passes its event as an argument; stdin is read only otherwise, so a caller that leaves it open can't hang us
-if [[ ! -t 0 && "${1:-}" != "{"* ]]; then
+# Codex passes its event as an argument, and a title and message come as arguments too. Stdin is read only
+# without any, so a caller that leaves it open can't hang us
+if [[ ! -t 0 && $# -eq 0 ]]; then
   stdin_json="$(cat)"
 fi
 
@@ -352,14 +298,30 @@ _source_project_env() {
   elif [[ -n "$dir" && -f "$dir/.codex-notify.env" ]]; then
     env_file="$dir/.codex-notify.env"
   fi
-  if [[ -n "$env_file" ]]; then
-    # Only source CODEX_NOTIFY_* and CODEX_SILENT lines for safety
-    while IFS= read -r line; do
-      case "$line" in
-        CODEX_NOTIFY_*=*|CODEX_SILENT=*) eval "export $line" ;;
-      esac
-    done < "$env_file"
-  fi
+  if [[ -z "$env_file" ]]; then return 0; fi
+  # The file comes with the project, which may be someone else's, so it is read and never run
+  local line name value
+  local pattern='^(CODEX_NOTIFY_[A-Z0-9_]+|CODEX_SILENT)=(.*)$'
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ $pattern ]] || continue
+    name="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    case "$name" in
+      # These run a command or choose a file to write to, so they count only from your own environment
+      CODEX_NOTIFY_HOOK|CODEX_NOTIFY_EXEC_CMD|CODEX_NOTIFY_ACTIVATE_CMD|CODEX_NOTIFY_LOG_FILE)
+        echo "agent-notify: ignored $name in $env_file; set it in your own environment instead" >&2
+        continue
+        ;;
+    esac
+    if [[ "$value" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ || "$value" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+      value="${BASH_REMATCH[1]}"
+    else
+      value="${value%%[[:space:]]#*}"
+      value="${value%"${value##*[![:space:]]}"}"
+    fi
+    export "$name=$value"
+  done < "$env_file"
 }
 
 # ---------------------------------------------------------------------------
@@ -508,6 +470,9 @@ _build_exec_cmd() {
     safe_bundle="${safe_bundle//\"/\\\"}"
     safe_folder="${folder_name//\\/\\\\}"
     safe_folder="${safe_folder//\"/\\\"}"
+    # The whole command goes to a shell, inside single quotes
+    local quote="'" escaped="'\\''"
+    safe_folder=${safe_folder//$quote/"$escaped"}
     printf "osascript -e 'tell application \"System Events\"' -e 'tell (first process whose bundle identifier is \"%s\")' -e 'set _n to \"%s\"' -e 'repeat with w in windows' -e 'if name of w contains _n then' -e 'perform action \"AXRaise\" of w' -e 'exit repeat' -e 'end if' -e 'end repeat' -e 'end tell' -e 'end tell' -e 'tell application id \"%s\" to activate'" \
       "$safe_bundle" "$safe_folder" "$safe_bundle"
     return
@@ -592,16 +557,19 @@ if not hook_event:
 # Detect agent from payload shape
 # Claude Code: has "last_assistant_message", "tool_name", or nested "notification" dict
 # Gemini CLI: has "prompt_response"
-has_gemini = "prompt_response" in data
-notif = data.get("notification", {})
+has_gemini = "prompt_response" in data or data.get("notification_type") == "ToolPermission"
+# Both agents send notification_type, title and message beside the rest; older ones nested them
+notif = data.get("notification")
+if not isinstance(notif, dict):
+    # dict(), as the macOS bash 3.2 takes braces around commas here as its own and splits the script
+    notif = dict(type=data.get("notification_type"), title=data.get("title"), message=data.get("message"))
+notif_type = clean(notif.get("type", ""))
 has_claude = (
     "last_assistant_message" in data
     or "tool_name" in data
     or hook_event in ("SessionStart", "SessionEnd", "SubagentStart",
                       "SubagentStop", "TeammateIdle", "TaskCompleted")
-    or (isinstance(notif, dict) and notif.get("type") in (
-        "permission_prompt", "idle_prompt", "auth_success", "elicitation_dialog"
-    ))
+    or bool(notif_type)
 )
 
 if has_gemini:
@@ -686,32 +654,25 @@ elif hook_event == "TaskCompleted":
 elif hook_event == "Notification":
     # Default to approval for notification events
     category = "approval"
-    if isinstance(notif, dict):
-        notif_type = clean(notif.get("type", ""))
-        notif_title = clean(notif.get("title", ""))
-        notif_msg = clean(notif.get("message", ""))
-
-        # Fine-grained categorization
-        if notif_type == "permission_prompt":
-            category = "approval"
-        elif notif_type == "idle_prompt":
-            category = "question"
-        elif notif_type == "elicitation_dialog":
-            category = "question"
-        elif notif_type == "auth_success":
-            category = "auth"
-
-        if notif_title:
-            title = f"{agent}: {clip(notif_title, 90)}"
-        if notif_msg:
-            last = notif_msg
-
-        # Gemini ToolPermission
-        if notif_type == "ToolPermission" or "ToolPermission" in notif_title:
-            category = "approval"
+    notif_title = clean(notif.get("title", ""))
+    notif_msg = clean(notif.get("message", ""))
+    category = dict(
+        idle_prompt="question",
+        elicitation_dialog="question",
+        elicitation_url_dialog="question",
+        agent_needs_input="question",
+        auth_success="auth",
+        auth_storage_failure="error",
+        agent_completed="completion",
+        elicitation_complete="completion",
+        elicitation_response="completion",
+    ).get(notif_type, "approval")
+    if notif_title or notif_msg:
+        title = f"{agent}: {clip(notif_title or notif_msg, 90)}"
+    last = notif_msg or notif_title or "Needs your attention"
 
 elif hook_event in ("Stop", "AfterAgent"):
-    category = "stop"
+    category = "completion"
 
     # Detect error conditions from message content (Claude Code)
     if has_claude and last:
@@ -906,6 +867,11 @@ _source_project_env "${project_cwd:-$PWD}"
 # ---------------------------------------------------------------------------
 # Load configuration (after per-project env so overrides take effect)
 # ---------------------------------------------------------------------------
+# Bash works out what it is given as a number, commands included, so only digits get that far
+_whole_number() {
+  if [[ "$1" =~ ^[0-9]{1,9}$ ]]; then printf '%s' "$((10#$1))"; else printf '0'; fi
+}
+
 quiet="${CODEX_NOTIFY_QUIET:-0}"
 sender_bundle="${CODEX_SENDER_BUNDLE:-com.microsoft.VSCode}"
 suppress_frontmost="${CODEX_SUPPRESS_FRONTMOST:-0}"
@@ -915,7 +881,7 @@ say_enabled="${CODEX_NOTIFY_SAY:-0}"
 webhook_url="${CODEX_NOTIFY_WEBHOOK:-}"
 webhook_preset="${CODEX_NOTIFY_WEBHOOK_PRESET:-}"
 bell_mode="${CODEX_NOTIFY_BELL:-auto}"
-min_duration="${CODEX_NOTIFY_MIN_DURATION:-0}"
+min_duration="$(_whole_number "${CODEX_NOTIFY_MIN_DURATION:-0}")"
 activate_cmd="${CODEX_NOTIFY_ACTIVATE_CMD:-}"
 show_git_branch="${CODEX_NOTIFY_GIT_BRANCH:-1}"
 
@@ -1204,7 +1170,7 @@ fi
 # ---------------------------------------------------------------------------
 # Rate limiting / throttle (opt-in)
 # ---------------------------------------------------------------------------
-throttle_secs="${CODEX_NOTIFY_THROTTLE:-0}"
+throttle_secs="$(_whole_number "${CODEX_NOTIFY_THROTTLE:-0}")"
 if [[ "$throttle_secs" -gt 0 ]] 2>/dev/null; then
   throttle_file="$HOME/.codex/.notify-last-ts"
   now_epoch="$(date +%s)"
@@ -1373,7 +1339,9 @@ _notify_fallback_macos() {
   if [[ -n "$subtitle" ]]; then
     fallback_msg="$msg - $subtitle"
   fi
-  osascript -e "display notification \"$fallback_msg\" with title \"$title\"" 2>/dev/null \
+  # Passed as arguments, so nothing an agent writes can become part of the script
+  osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' \
+    "$title" "$fallback_msg" >/dev/null 2>&1 \
     || echo "$title: $fallback_msg" >&2
 }
 
@@ -1397,12 +1365,28 @@ _send_notification_linux() {
   fi
 }
 
+# Text for a single-quoted PowerShell string. PowerShell also ends one at a curly quote.
+_ps_quoted() {
+  local text="$1" quote
+  for quote in "'" $'\xe2\x80\x98' $'\xe2\x80\x99' $'\xe2\x80\x9a' $'\xe2\x80\x9b'; do
+    text="${text//"$quote"/$quote$quote}"
+  done
+  printf '%s' "$text"
+}
+
+_xml_text() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
 _send_notification_windows() {
+  local toast_title toast_msg
+  toast_title="$(_ps_quoted "$(_xml_text "$title")")"
+  toast_msg="$(_ps_quoted "$(_xml_text "$msg")")"
   powershell.exe -NoProfile -Command "
     [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
     [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
     \$xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
-    \$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>$title</text><text>$msg</text></binding></visual></toast>')
+    \$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>$toast_title</text><text>$toast_msg</text></binding></visual></toast>')
     \$toast = [Windows.UI.Notifications.ToastNotification]::new(\$xml)
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('agent-notify').Show(\$toast)
   " 2>/dev/null || echo "$title: $msg" >&2
@@ -1434,7 +1418,7 @@ play_sound() {
       ;;
     windows)
       powershell.exe -NoProfile -Command "
-        (New-Object Media.SoundPlayer '$s').PlaySync()
+        (New-Object Media.SoundPlayer '$(_ps_quoted "$s")').PlaySync()
       " >/dev/null 2>&1 &
       disown 2>/dev/null || true
       ;;
@@ -1454,6 +1438,8 @@ speak_tts() {
       local say_args=()
       if [[ -n "$voice" ]]; then say_args+=(-v "$voice"); fi
       if [[ -n "$rate" ]]; then say_args+=(-r "$rate"); fi
+      # With a device that isn't connected, say stays silent and doesn't use another
+      if [[ -n "${CODEX_NOTIFY_SAY_DEVICE:-}" ]]; then say_args+=(-a "$CODEX_NOTIFY_SAY_DEVICE"); fi
       say ${say_args[@]+"${say_args[@]}"} "$text" >/dev/null 2>&1 &
       disown
       ;;
@@ -1473,7 +1459,7 @@ speak_tts() {
       powershell.exe -NoProfile -Command "
         Add-Type -AssemblyName System.Speech
         \$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
-        \$synth.Speak('$text')
+        \$synth.Speak('$(_ps_quoted "$text")')
       " >/dev/null 2>&1 &
       disown 2>/dev/null || true
       ;;
@@ -1695,7 +1681,7 @@ PYWEBHOOK
   fi
 
   curl -s -X POST -H "Content-Type: application/json" \
-    -d "$webhook_body" "$webhook_target" >/dev/null 2>&1 &
+    -d "$webhook_body" --url "$webhook_target" >/dev/null 2>&1 &
   disown
 fi
 
