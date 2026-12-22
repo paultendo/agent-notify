@@ -104,4 +104,15 @@ if [[ "$(uname -s)" == Darwin ]]; then
   has "$(tr '\n' ' ' < "$OUT.say")" "say -a Desk speaker Hello" "speech device"
 fi
 
+# --- installing never writes through a link, into someone's checkout
+installer="${script%/*}/install-agent-notify.sh"
+echo mine > "$tmp/checkout"
+mkdir -p "$tmp/dest"
+ln -s "$tmp/checkout" "$tmp/dest/agent-notify"
+if CODEX_NOTIFY_BIN_DIR="$tmp/dest" bash "$installer" > /dev/null 2>&1; then fail "installed over a link"; fi
+[[ "$(cat "$tmp/checkout")" == mine ]] || fail "wrote through a link"
+rm "$tmp/dest/agent-notify"
+CODEX_NOTIFY_BIN_DIR="$tmp/dest" bash "$installer" > /dev/null
+[[ "$("$tmp/dest/agent-notify" --version)" == "agent-notify $(cat "${script%/*}/VERSION")" ]] || fail "installed version"
+
 echo "hooks: ok"

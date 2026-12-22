@@ -11,21 +11,15 @@ if [[ ! -f "$src" ]]; then
   exit 1
 fi
 
+# Copying onto a link would replace the file it points to, such as the script in a git checkout
+if [[ -L "$dest" ]]; then
+  echo "Error: $dest is a link to $(readlink "$dest"). Update that copy, or remove the link and run this again." >&2
+  exit 1
+fi
+
 mkdir -p "$dest_dir"
 cp "$src" "$dest"
 chmod +x "$dest"
-
-if [[ -f "$script_dir/VERSION" ]]; then
-  ver="$(cat "$script_dir/VERSION")"
-  # Cross-platform sed -i (macOS needs '' arg, Linux does not)
-  if sed --version >/dev/null 2>&1; then
-    # GNU sed (Linux)
-    sed -i "s/^VERSION=.*/VERSION=\"$ver\"/" "$dest"
-  else
-    # BSD sed (macOS)
-    sed -i '' "s/^VERSION=.*/VERSION=\"$ver\"/" "$dest"
-  fi
-fi
 
 echo "Installed: $dest"
 
