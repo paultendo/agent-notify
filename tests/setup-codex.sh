@@ -7,7 +7,18 @@ script="$repo_root/agent-notify"
 tmp_home="$(mktemp -d)"
 trap 'rm -rf "$tmp_home"' EXIT
 
-mkdir -p "$tmp_home/.codex"
+unset CODEX_HOME
+mkdir -p "$tmp_home/.codex" "$tmp_home/bin"
+export PATH="$tmp_home/bin:$PATH"
+
+# A stand-in for Codex that has hooks, or doesn't
+codex_with_hooks() {
+  printf '#!/usr/bin/env bash\nprintf "goals  stable  true\\nhooks  stable  %s\\nplugin_hooks  removed  false\\n"\n' "$1" > "$tmp_home/bin/codex"
+  chmod +x "$tmp_home/bin/codex"
+}
+
+# --- a Codex without hooks: the notify setting
+codex_with_hooks false
 cat > "$tmp_home/.codex/config.toml" <<'EOF'
 model = "gpt-5.4"
 
@@ -72,5 +83,37 @@ if [[ "$(cat "$config_file")" != "$expected" ]]; then
   echo "expected a new config holding only the hook, got: $(cat "$config_file")" >&2
   exit 1
 fi
+
+# --- a Codex with hooks: hooks.json, with the user's own kept, and our entry in notify still there
+codex_with_hooks true
+hooks_file="$tmp_home/.codex/hooks.json"
+[[ ! -e "$hooks_file" ]] || { echo "hooks written for a Codex without them" >&2; exit 1; }
+helper="/x/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+
+check() {
+  local before="$1" after="$2"
+  printf '%s\n[tui]\nnotify = "mine"\n' "$before" > "$config_file"
+  printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}' > "$hooks_file"
+  HOME="$tmp_home" "$script" --setup-codex >/dev/null
+  HOME="$tmp_home" "$script" --setup-codex >/dev/null
+  python3 - "$config_file" "$hooks_file" "$after" <<'PY'
+import json, pathlib, sys, tomllib
+
+config = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
+assert config.get("notify") == json.loads(sys.argv[3]), config
+assert config["tui"] == {"notify": "mine"}, config
+hooks = json.loads(pathlib.Path(sys.argv[2]).read_text())["hooks"]
+assert hooks["Stop"][0] == {"hooks": [{"type": "command", "command": "mine"}]}, hooks
+assert [len(hooks[event]) for event in ("Stop", "PermissionRequest")] == [2, 1], hooks
+ours = hooks["Stop"][1]["hooks"][0]
+assert "agent-notify" in ours["command"] and "async" not in ours and ours["timeout"] == 10, ours
+PY
+}
+check 'notify = ["/x/agent-notify"]' "[\"$script\"]"
+check 'notify = ["/x/other"]' '["/x/other"]'
+check 'model = "m"' null
+# Computer use keeps the notifier it found inside its own entry
+check "notify = [\"$helper\", \"turn-ended\", \"--previous-notify\", \"[\\\"/x/codex-notify\\\"]\"]" "[\"$helper\", \"turn-ended\", \"--previous-notify\", \"[\\\"$script\\\"]\"]"
+check "notify = [\"$helper\", \"turn-ended\", \"--previous-notify\", \"[\\\"/x/other\\\"]\"]" "[\"$helper\", \"turn-ended\", \"--previous-notify\", \"[\\\"/x/other\\\"]\"]"
 
 echo "setup-codex: all cases pass"

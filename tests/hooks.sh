@@ -47,6 +47,19 @@ out="$(send '{"hook_event_name":"Notification","session_id":"s","cwd":"'"$tmp/pr
 has "$out" "Claude: Claude needs your permission to use Bash" "Claude permission prompt"
 out="$(send '{"hook_event_name":"Notification","session_id":"s","cwd":"'"$tmp/project"'","message":"Allow write_file?","notification_type":"ToolPermission","details":{}}')"
 has "$out" "Gemini: Allow write_file?" "Gemini permission prompt"
+codex_asks='{"hook_event_name":"PermissionRequest","session_id":"s","turn_id":"t","cwd":"'"$tmp/project"'","tool_name":"Bash","tool_input":{"command":"npm install"}}'
+codex_done='{"hook_event_name":"Stop","session_id":"s","turn_id":"t","cwd":"'"$tmp/project"'","last_assistant_message":"Done"}'
+has "$(send "$codex_asks")" "Codex: Needs your permission to use Bash -- npm install" "Codex permission request"
+has "$(send "$codex_done")" "Codex: Done" "Codex finished turn"
+[[ -z "$(CODEX_NOTIFY_EVENT_TYPES=approval-required send "$codex_done")" ]] || fail "Codex event types"
+# Both routes set up: the older one speaks for a turn the hook hasn't told of, and only then
+old_route() { "$script" '{"type":"agent-turn-complete","thread-id":"s","turn-id":"'"$1"'","cwd":"/","input-messages":["hi"],"last-assistant-message":"Done"}' 2>&1 < /dev/null; }
+[[ -z "$(old_route t)" ]] || fail "told twice of one turn"
+has "$(old_route another)" "Codex: Done" "the older route without a trusted hook"
+mkdir -p "$tmp/.codex"
+echo 'approvals_reviewer = "auto_review"' > "$tmp/.codex/config.toml"
+[[ -z "$(send "$codex_asks")" ]] || fail "told the user of a request Codex's own reviewer answers"
+rm "$tmp/.codex/config.toml"
 export CODEX_NOTIFY_LOG=1
 send '{"hook_event_name":"Stop","session_id":"s","cwd":"'"$tmp/project"'","last_assistant_message":"Done"}' > /dev/null
 has "$(tail -1 "$tmp/.codex/notify.log")" "[completion]" "Stop is a completion"

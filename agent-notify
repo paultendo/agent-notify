@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="1.3.1"
+VERSION="1.4.0"
 
 # ---------------------------------------------------------------------------
 # Platform detection
@@ -17,20 +17,20 @@ detect_platform() {
 detect_platform
 
 # ---------------------------------------------------------------------------
-# Hook setup for the agents that keep JSON settings (Claude Code, Gemini CLI)
+# Hook setup. All three agents keep their hooks in JSON, in the same shape
 # ---------------------------------------------------------------------------
 _setup_json_hooks() {
-  local agent="$1" config_file="$2" done_event="$3" self
+  local agent="$1" config_file="$2" done_event="$3" ask_event="$4" self
   self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
   if ! command -v python3 >/dev/null 2>&1; then
     echo "agent-notify: error: python3 required for $agent setup" >&2
     return 1
   fi
   mkdir -p "$(dirname "$config_file")"
-  python3 - "$self" "$config_file" "$agent" "$done_event" <<'PYSETUP'
+  python3 - "$self" "$config_file" "$agent" "$done_event" "$ask_event" <<'PYSETUP'
 import json, os, shlex, shutil, sys
 
-script, config_path, agent, done_event = sys.argv[1:]
+script, config_path, agent, done_event, ask_event = sys.argv[1:]
 
 def refuse(why):
     print(f"agent-notify: error: {config_path} {why}. Nothing was changed.", file=sys.stderr)
@@ -52,7 +52,7 @@ def ours(hook):
     return isinstance(hook, dict) and "agent-notify" in str(hook.get("command", ""))
 
 hooks = settings.setdefault("hooks", {})
-for event in (done_event, "Notification"):
+for event in (done_event, ask_event):
     groups = hooks.setdefault(event, [])
     if not isinstance(groups, list):
         refuse(f"does not have a list of hooks for {event}")
@@ -63,6 +63,9 @@ for event in (done_event, "Notification"):
     hook = {"type": "command", "command": shlex.quote(script)}
     if agent == "Gemini CLI":
         hook = {"name": "agent-notify", **hook, "timeout": 10000}  # milliseconds
+    elif agent == "Codex CLI":
+        # Seconds. Not "async": Codex stops such a hook as it exits, which is when the last turn is done
+        hook = {**hook, "timeout": 10}
     groups.append({"hooks": [hook]})
 
 if agent == "Gemini CLI" and hooks.get("enabled") is True:
@@ -78,6 +81,81 @@ with open(config_path, "w", encoding="utf-8") as f:
     f.write("\n")
 print(f"{agent}: added hooks to {config_path}")
 PYSETUP
+}
+
+# For a Codex without hooks
+_setup_codex_notify() {
+  local config_file="$1" self tmp
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  mkdir -p "$(dirname "$config_file")"
+  # A root key has to come before the first [table]; after it, TOML files the key under that table
+  if [[ -f "$config_file" ]] && awk '/^[[:space:]]*\[/ { exit } /^[[:space:]]*notify[[:space:]]*=/ { found = 1; exit } END { exit !found }' "$config_file"; then
+    echo "Codex CLI: notify hook already configured in $config_file"
+  else
+    tmp="$(mktemp)"
+    {
+      printf 'notify = ["%s"]\n' "$self"
+      if [[ -s "$config_file" ]]; then
+        printf '\n'
+        # Drop a hook an older agent-notify appended under the last table, where Codex never read it
+        awk '/^[[:space:]]*\[/ { in_table = 1 } !(in_table && /^notify = \[".*agent-notify"\]$/)' "$config_file"
+      fi
+    } > "$tmp"
+    # Written through, not moved, so the file keeps its permissions and a symlinked config stays a symlink
+    cat "$tmp" > "$config_file"
+    rm -f "$tmp"
+    echo "Codex CLI: added notify hook to $config_file"
+  fi
+}
+
+# Our entry in the older "notify" setting stays, as Codex runs a new hook only once the user trusts it. Until then
+# that entry still tells them of finished turns; after that it skips each turn the hook has told them of. It may name
+# an older copy that doesn't know to skip, so it is pointed at this one. Codex's computer use puts itself in that
+# setting and keeps what was there as --previous-notify, so ours can be inside its entry.
+_update_codex_notify() {
+  [[ -f "$1" ]] || return 0
+  python3 - "$1" "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" <<'PYNOTIFY'
+import json, os, re, shutil, sys
+
+path, script = sys.argv[1:]
+with open(path, encoding="utf-8") as f:
+    lines = f.read().splitlines(keepends=True)
+
+def ours(program):
+    return os.path.basename(str(program)) in ("agent-notify", "codex-notify")
+
+def updated(argv):
+    if argv and ours(argv[0]):
+        return [script]
+    if "--previous-notify" in argv[:-1]:
+        at = argv.index("--previous-notify") + 1
+        try:
+            return argv[:at] + [json.dumps(updated(json.loads(argv[at])))] + argv[at + 1:]
+        except (TypeError, ValueError):
+            pass
+    return argv
+
+for index, line in enumerate(lines):
+    if re.match(r"\s*\[", line):
+        break  # only a key before the first table is the setting
+    found = re.match(r"\s*notify\s*=\s*(.*?)\s*$", line)
+    if not found:
+        continue
+    try:
+        argv = json.loads(found[1])
+        assert isinstance(argv, list) and all(isinstance(part, str) for part in argv)
+    except (ValueError, AssertionError):
+        break  # written some other way: left as it is
+    new = updated(argv)
+    if [part.replace("\\/", "/") for part in new] == [part.replace("\\/", "/") for part in argv]:
+        break
+    lines[index] = f"notify = {json.dumps(new, ensure_ascii=False)}\n"
+    shutil.copy2(path, path + ".before-agent-notify")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("".join(lines))
+    print(f"Codex CLI: the older notify setting in {path} now runs this agent-notify")
+    break
+PYNOTIFY
 }
 
 # ---------------------------------------------------------------------------
@@ -96,8 +174,8 @@ Supports: Codex CLI · Claude Code · Gemini CLI
 Platforms: macOS · Linux · Windows (WSL / Git Bash)
 
 Usage:
-  agent-notify <json-payload>        Codex notify-hook mode (argv)
-  echo '<json>' | agent-notify       Claude Code / Gemini CLI hook mode (stdin)
+  echo '<json>' | agent-notify       Hook mode: Codex, Claude Code and Gemini CLI (stdin)
+  agent-notify <json-payload>        Codex's older notify setting (argv)
   agent-notify "Title" "Message"     Manual notification
   agent-notify --test                Codex completion notification
   agent-notify --test-approval       Codex approval notification
@@ -158,13 +236,18 @@ HELP
     exit 0
     ;;
   --test)
-    exec "$0" '{"type":"agent-turn-complete","last-assistant-message":"Test notification from agent-notify","input-messages":["This is a test"],"thread-id":"test","cwd":"'"$PWD"'"}'
+    echo '{"hook_event_name":"Stop","session_id":"test","turn_id":"test","cwd":"'"$PWD"'","last_assistant_message":"Test Codex notification from agent-notify"}' \
+      | "$0"
+    exit $?
     ;;
   --test-say)
     CODEX_NOTIFY_SAY=1 exec "$0" '{"type":"agent-turn-complete","last-assistant-message":"Test notification from agent-notify","input-messages":["This is a test"],"thread-id":"test","cwd":"'"$PWD"'"}'
     ;;
   --test-approval)
-    exec "$0" '{"type":"approval-required","last-assistant-message":"Waiting for approval","input-messages":["approve?"],"thread-id":"test","cwd":"'"$PWD"'"}'
+    # An empty CODEX_HOME, so it shows even where Codex's own reviewer answers
+    echo '{"hook_event_name":"PermissionRequest","session_id":"test","turn_id":"test","cwd":"'"$PWD"'","tool_name":"Bash","tool_input":{"command":"npm install"}}' \
+      | CODEX_HOME=/nonexistent "$0"
+    exit $?
     ;;
   --test-bell)
     printf '\a' >&2
@@ -201,36 +284,26 @@ HELP
     exit 0
     ;;
   --setup-codex)
-    self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-    config_dir="$HOME/.codex"
-    config_file="$config_dir/config.toml"
-    mkdir -p "$config_dir"
-    # A root key has to come before the first [table]; after it, TOML files the key under that table
-    if [[ -f "$config_file" ]] && awk '/^[[:space:]]*\[/ { exit } /^[[:space:]]*notify[[:space:]]*=/ { found = 1; exit } END { exit !found }' "$config_file"; then
-      echo "Codex CLI: notify hook already configured in $config_file"
-    else
-      tmp="$(mktemp)"
-      {
-        printf 'notify = ["%s"]\n' "$self"
-        if [[ -s "$config_file" ]]; then
-          printf '\n'
-          # Drop a hook an older agent-notify appended under the last table, where Codex never read it
-          awk '/^[[:space:]]*\[/ { in_table = 1 } !(in_table && /^notify = \[".*agent-notify"\]$/)' "$config_file"
-        fi
-      } > "$tmp"
-      # Written through, not moved, so the file keeps its permissions and a symlinked config stays a symlink
-      cat "$tmp" > "$config_file"
-      rm -f "$tmp"
-      echo "Codex CLI: added notify hook to $config_file"
+    codex_dir="${CODEX_HOME:-$HOME/.codex}"
+    # Hooks took over from the "notify" setting, which holds one program and hears only of finished turns
+    # (its list is read whole first: a grep that stops early would make codex fail on the closed pipe)
+    if command -v codex >/dev/null 2>&1 && features="$(codex features list 2>/dev/null)" \
+      && ! grep -qE '^hooks[[:space:]].*[[:space:]]true[[:space:]]*$' <<< "$features"; then
+      _setup_codex_notify "$codex_dir/config.toml"
+      exit 0
     fi
+    _setup_json_hooks "Codex CLI" "$codex_dir/hooks.json" Stop PermissionRequest || exit 1
+    _update_codex_notify "$codex_dir/config.toml"
+    echo "Codex CLI: new hooks run once you trust them. Start codex and choose to review or trust them, or type /hooks."
+    echo "Until then, an agent-notify you already had in the notify setting goes on telling you of finished turns."
     exit 0
     ;;
   --setup-claude)
-    _setup_json_hooks "Claude Code" "$HOME/.claude/settings.json" Stop
+    _setup_json_hooks "Claude Code" "$HOME/.claude/settings.json" Stop Notification
     exit $?
     ;;
   --setup-gemini)
-    _setup_json_hooks "Gemini CLI" "$HOME/.gemini/settings.json" AfterAgent
+    _setup_json_hooks "Gemini CLI" "$HOME/.gemini/settings.json" AfterAgent Notification
     exit $?
     ;;
   --update)
@@ -276,8 +349,8 @@ HELP
 esac
 
 # ---------------------------------------------------------------------------
-# Read stdin (for Claude Code / Gemini CLI hooks)
-# IMPORTANT: never write to stdout — Claude Code and Gemini CLI parse it
+# Read stdin (for hooks)
+# IMPORTANT: never write to stdout — the agents parse it
 # ---------------------------------------------------------------------------
 stdin_json=""
 # Codex passes its event as an argument, and a title and message come as arguments too. Stdin is read only
@@ -500,7 +573,7 @@ session_id=""
 project_cwd=""
 
 if [[ -n "$stdin_json" && "$stdin_json" == "{"* ]]; then
-  # ---- stdin JSON: Claude Code or Gemini CLI ----
+  # ---- stdin JSON: a hook of Codex, Claude Code or Gemini CLI ----
   if ! command -v python3 >/dev/null 2>&1; then
     echo "agent-notify: error: python3 required for JSON payloads" >&2
     exit 1
@@ -509,11 +582,40 @@ if [[ -n "$stdin_json" && "$stdin_json" == "{"* ]]; then
   while IFS= read -r line; do
     parsed+=("$line")
   done < <(python3 - "$stdin_json" <<'PY'
-import json, re, sys
+import json, os, re, sys, time
 
 def clean(val):
     s = "" if val is None else str(val)
     return " ".join(s.split())
+
+def note_told(turn):
+    """For the older notify setting, which Codex runs after this hook: it skips a turn noted here."""
+    told = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), ".notify-told")
+    if not re.fullmatch(r"[\w-]{1,80}", turn):
+        return
+    try:
+        os.makedirs(told, exist_ok=True)
+        for old in os.scandir(told):
+            if time.time() - old.stat().st_mtime > 3600:
+                os.unlink(old.path)
+        open(os.path.join(told, turn), "w").close()
+    except OSError:
+        pass  # at worst the user hears of the turn twice
+
+def codex_asks_the_person():
+    """Codex runs its permission hook before its own reviewer answers, so with one there is nothing to tell."""
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    try:
+        with open(os.path.join(home, "config.toml"), encoding="utf-8") as f:
+            for line in f:
+                if line.lstrip().startswith("["):
+                    break
+                found = re.match(r"\s*approvals_reviewer\s*=\s*[\x22\x27](\w+)", line)
+                if found:
+                    return found.group(1) == "user"
+    except OSError:
+        pass
+    return True
 
 def clip(s, limit):
     s = clean(s)
@@ -555,6 +657,7 @@ if not hook_event:
     sys.exit(1)
 
 # Detect agent from payload shape
+# Codex: names the turn, as no other agent does
 # Claude Code: has "last_assistant_message", "tool_name", or nested "notification" dict
 # Gemini CLI: has "prompt_response"
 has_gemini = "prompt_response" in data or data.get("notification_type") == "ToolPermission"
@@ -564,7 +667,8 @@ if not isinstance(notif, dict):
     # dict(), as the macOS bash 3.2 takes braces around commas here as its own and splits the script
     notif = dict(type=data.get("notification_type"), title=data.get("title"), message=data.get("message"))
 notif_type = clean(notif.get("type", ""))
-has_claude = (
+has_codex = "turn_id" in data
+has_claude = not has_codex and (
     "last_assistant_message" in data
     or "tool_name" in data
     or hook_event in ("SessionStart", "SessionEnd", "SubagentStart",
@@ -572,7 +676,18 @@ has_claude = (
     or bool(notif_type)
 )
 
-if has_gemini:
+if has_codex:
+    agent = "Codex"
+    last = clean(data.get("last_assistant_message", "")) or "Turn complete"
+    kind = dict(Stop="agent-turn-complete", PermissionRequest="approval-required").get(hook_event, "")
+    allowed = [k.strip() for k in os.environ.get("CODEX_NOTIFY_EVENT_TYPES", "*").split(",") if k.strip()] or ["*"]
+    if kind and "*" not in allowed and kind not in allowed:
+        sys.exit(0)
+    if hook_event == "PermissionRequest" and not codex_asks_the_person():
+        sys.exit(0)
+    if hook_event == "Stop":
+        note_told(clean(data.get("turn_id", "")))
+elif has_gemini:
     agent = "Gemini"
     last = clean(data.get("prompt_response", "")) or "Task complete"
 elif has_claude:
@@ -650,6 +765,14 @@ elif hook_event == "TaskCompleted":
     last = f"Task completed: {task_subj}" if task_subj else "Task completed"
     if teammate:
         last += f" (by {teammate})"
+
+elif hook_event == "PermissionRequest":
+    category = "approval"
+    tool = clean(data.get("tool_name", "")) or "a tool"
+    wants = data.get("tool_input")
+    wants = wants if isinstance(wants, dict) else dict()
+    title = f"{agent}: Needs your permission to use {clip(tool, 60)}"
+    last = clean(wants.get("description") or wants.get("command") or wants.get("file_path")) or "Waiting for your answer"
 
 elif hook_event == "Notification":
     # Default to approval for notification events
@@ -729,7 +852,7 @@ PY
   styled_msg="${parsed[12]:-$msg}"
 
 elif [[ -n "$payload" && "$payload" == "{"* ]]; then
-  # ---- argv JSON: Codex CLI ----
+  # ---- argv JSON: Codex's older notify setting ----
   if ! command -v python3 >/dev/null 2>&1; then
     echo "agent-notify: error: python3 required for JSON payloads" >&2
     exit 1
@@ -779,6 +902,11 @@ try:
     payload = json.loads(sys.argv[1])
 except Exception:
     sys.exit(1)
+
+turn = clean(payload.get("turn-id", ""))
+told = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), ".notify-told")
+if re.fullmatch(r"[\w-]{1,80}", turn) and os.path.exists(os.path.join(told, turn)):
+    sys.exit(0)  # our hook has told the user of this turn
 
 event_type = clean(payload.get("type", ""))
 allow_env = os.environ.get("CODEX_NOTIFY_EVENT_TYPES", "*")
@@ -1358,7 +1486,7 @@ _send_notification_linux() {
     fi
     notify-send "${ns_args[@]}" "$title" "$msg" 2>/dev/null || true
   elif command -v zenity >/dev/null 2>&1; then
-    zenity --notification --text="$title: $msg" 2>/dev/null &
+    zenity --notification --text="$title: $msg" >/dev/null 2>&1 &
     disown
   else
     echo "$title: $msg" >&2

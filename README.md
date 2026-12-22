@@ -41,7 +41,7 @@ agent-notify --setup           # configure all detected agents
 Configure agents individually:
 
 ```bash
-agent-notify --setup-codex     # Codex CLI → ~/.codex/config.toml
+agent-notify --setup-codex     # Codex → ~/.codex/hooks.json
 agent-notify --setup-claude    # Claude Code → ~/.claude/settings.json
 agent-notify --setup-gemini    # Gemini CLI → ~/.gemini/settings.json
 ```
@@ -140,7 +140,7 @@ sudo dnf install espeak-ng       # optional TTS
 
 | Agent | Hook type | Config file | Events |
 |-------|-----------|-------------|--------|
-| **Codex CLI** | argv JSON | `~/.codex/config.toml` | `agent-turn-complete`, `approval-required` |
+| **Codex** | stdin JSON | `~/.codex/hooks.json` | `Stop`, `PermissionRequest` |
 | **Claude Code** | stdin JSON | `~/.claude/settings.json` | `Stop`, `Notification` (permission, idle, auth) |
 | **Gemini CLI** | stdin JSON | `~/.gemini/settings.json` | `AfterAgent`, `Notification` (tool permission) |
 
@@ -310,6 +310,8 @@ CODEX_NOTIFY_MIN_DURATION=30
 
 - **How does terminal detection work?** Agent-notify reads `TERM_PROGRAM`, `__CFBundleIdentifier`, and multiplexer env vars (`TMUX`, `ZELLIJ`, `KITTY_WINDOW_ID`, `WEZTERM_PANE`) to auto-detect your terminal and build the right focus command. Override with `CODEX_ACTIVATE_BUNDLE`.
 - **Does it work with tmux?** Yes. Clicking the notification will select the correct tmux window and pane. It uses the tmux socket path for reliable targeting across sessions.
+- **Codex shows no notifications?** Codex runs a new hook only once you trust it: start `codex` and choose to trust the hooks, or type `/hooks`. After an update that changes the hook, it asks again.
+- **No notification when Codex asks for permission?** With `approvals_reviewer` set to `auto_review`, Codex's own reviewer answers most requests, and the hook can't tell which ones reach you, so agent-notify stays quiet about them.
 - **Does it work with the Codex macOS app?** Yes. If the Codex macOS app (`com.openai.codex`) is frontmost when the notification fires, clicking it will activate the Codex app instead of VS Code. This is automatic — no configuration needed.
 - **Does it work over SSH?** Yes. Terminal bell (`CODEX_NOTIFY_BELL=auto`) fires automatically when no display server is detected. Many terminal emulators convert the bell to a native notification.
 - **Can I use different settings per project?** Yes. Drop a `.agent-notify.env` file in any project root. See [Per-project configuration](#per-project-configuration) above.
@@ -351,6 +353,7 @@ CODEX_NOTIFY_MIN_DURATION=30
 <details>
 <summary><strong>Changelog</strong></summary>
 
+- **1.4.0** — Codex uses hooks, like Claude Code and Gemini CLI, so it tells you when it needs permission as well as when it has finished, and works beside its computer use, which takes over the `notify` setting. Run `agent-notify --setup-codex` again, then trust the hooks when Codex asks. An entry you already had in `notify` keeps working until you do, and then skips the turns the hook has told you of. A Codex without hooks still gets the `notify` entry.
 - **1.3.1** — The installer and `--update` no longer write through a link, which replaced the file it pointed to.
 - **1.3.0** — Security: a project's `.agent-notify.env` is read and no longer run, and settings that run a command or choose the log file are ignored there; the text of a notification can no longer run anything on Windows, or on macOS without `terminal-notifier`. `--setup-claude` and `--setup-gemini` write hooks in the shape both agents document, replace the ones older versions wrote, and leave a settings file they can't read alone: run `agent-notify --setup` again after updating. Claude Code's and Gemini CLI's permission prompts show what is being asked. A finished turn counts as `completion`, as documented. A title and message no longer wait for stdin. `CODEX_NOTIFY_SAY_DEVICE` (#5). `--update` points Homebrew installs to `brew upgrade`.
 - **1.2.0** — Formatting follows the destination: plain text on the desktop, in speech and on phones, real bold in the terminal, Slack mrkdwn, Telegram HTML and markdown for Discord; the generic webhook and your own hook get the text as written, with `title_plain` and `message_plain`. ntfy no longer shows raw JSON. `CODEX_NOTIFY_WEBHOOK_CATEGORIES` and `CODEX_NOTIFY_AGENT_NAME`. Per-window focus for all terminals. `--setup-codex` puts the hook at the root of the config and repairs configs an older version broke. An event passed as an argument no longer waits on stdin. Licence: AGPL-3.0-only (1.1.0 and earlier were MIT).
@@ -371,7 +374,7 @@ AGPL-3.0-only. See `LICENSE`. Releases up to and including v1.1.0 were published
 ## Uninstall
 
 - Remove hooks from your agent config files:
-  - Codex CLI: remove `notify` line from `~/.codex/config.toml`
+  - Codex: remove hooks from `~/.codex/hooks.json` (before 1.4.0: the `notify` line in `~/.codex/config.toml`)
   - Claude Code: remove hooks from `~/.claude/settings.json`
   - Gemini CLI: remove hooks from `~/.gemini/settings.json`
 - Delete the script: `rm ~/bin/agent-notify`
