@@ -1,8 +1,8 @@
 class AgentNotify < Formula
   desc "Cross-platform notifications for AI coding agents (Codex, Claude Code, Gemini CLI)"
   homepage "https://github.com/paultendo/agent-notify"
-  url "https://github.com/paultendo/agent-notify/archive/refs/tags/v1.3.1.tar.gz"
-  sha256 "71225b99675d9b7c6fdc8c94981e40925a27d8960bd1c2da19fe871ca0d72f00"
+  url "https://github.com/paultendo/agent-notify/archive/refs/tags/v1.4.0.tar.gz"
+  sha256 "6ac59d381a22b41f30bccf95e27b441b5ba9582c1ca912a814926228732dae4a"
   license "AGPL-3.0-only"
 
   def install
